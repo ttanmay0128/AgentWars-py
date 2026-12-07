@@ -1,98 +1,80 @@
-"""AgentWars Python starter entry point.
-
-Edit `setup_match`, `on_turn`, and `on_match_end` below to implement your bot.
-Configure SERVER_URL, TEAM_NAME, TEAM_TOKEN, and VIEWER_PORT via env vars.
-Do NOT modify anything inside `client/`.
-
-Available Actions (returned by `on_turn`):
-
-1. `move(direction)`
-    Moves your agent 1 tile in the given compass direction:
-    `'N'`, `'NE'`, `'E'`, `'SE'`, `'S'`, `'SW'`, `'W'`, or `'NW'`.
-    - Leaves a permanent trail on the tile you moved from.
-    - Cannot move out of bounds, into obstacles, into existing trails,
-      or onto the opponent's current tile (`state.board.legal_moves()` lists valid moves).
-    - Stepping onto the center tile `(4, 4)` when `state.pickup` is `True`
-      picks up the bomb (`state.has_bomb` becomes `True`).
-
-2. `place_bomb(countdown)`
-    Places a bomb on your current tile with a fuse of `2`, `3`, `4`, or `5` turns.
-    - Requires `state.has_bomb` to be `True` (otherwise the server rejects it).
-    - Consumes your turn: you stay in place and do not leave a new trail.
-    - When the countdown reaches `0`, it detonates in a 3x3 blast centered on
-      the bomb's tile, destroying trails and obstacles and eliminating any agent
-      caught inside (hitting both agents results in a draw).
-"""
-
+"""AgentWars entry point: connects the official client to IsolationBot.
+Keep isolation_bot.py and isolation_sim.py in the same folder."""
 from __future__ import annotations
 
-import random
-from typing import Any
+from client import (DIR_DELTAS, Action, EndInfo, StartInfo, TurnState, move,
+                    place_bomb, run_agent)
+from isolation_bot import IsolationBot
+from isolation_sim import BIT, VIEW, Obs
 
-from client import (
-    Action,
-    EndInfo,
-    StartInfo,
-    TurnState,
-    move,
-    place_bomb,
-    run_agent,
-)
-
-# Persistent state shared across all matches in a session.
-tournament_state: dict[str, Any] = {
-    "matches": 0,
-    "wins": 0,
-    "draws": 0,
-    "losses": 0,
-}
+tournament_state: dict = {"matches": 0, "wins": 0, "draws": 0, "losses": 0}
 
 
-def setup_match(
-    start: StartInfo,
-    tournament_state: dict[str, Any],
-) -> dict[str, Any]:
-    """Called once when a match starts. Return your per-match state."""
-    return {
-        "match_id": start.match_id,
-        "you": start.you,
-        "rng": random.Random(),
-    }
+def sq(coord):
+    return coord[0] * 9 + coord[1]
 
 
-def on_turn(
-    state: TurnState,
-    match_state: dict[str, Any],
-    tournament_state: dict[str, Any],
-) -> Action:
-    """Called each turn. Return `move(direction)` or `place_bomb(countdown)`."""
-    legal = state.board.legal_moves()
-    if not legal:
-        return move("N")
-
-    """ Example bomb usage:
-    if state.has_bomb:
-        return place_bomb(3)
-    """
-    _ = place_bomb
-
-    chosen = match_state["rng"].choice(legal)
-    return move(chosen)  # type: ignore[arg-type]
+def setup_match(start: StartInfo, tournament_state: dict) -> dict:
+    # use half the server's limit, leaving room for network delay
+    bot = IsolationBot(limit=start.turn_timeout_ms / 1000, safety=0.5,
+                       particles=150, worlds=100)
+    obst = 0
+    for c in start.obstacles:
+        obst |= BIT[sq(c)]
+    me = 0 if start.you == "A" else 1
+    bot.reset(me, obst, sq(start.pos), sq(start.opp_start))
+    print(f"[bot] turn limit {start.turn_timeout_ms} ms")
+    return {"bot": bot, "me": me, "offset": None}
 
 
-def on_match_end(
-    end: EndInfo,
-    match_state: dict[str, Any],
-    tournament_state: dict[str, Any],
-) -> None:
-    """Called when a match finishes. Update `tournament_state` across matches."""
+def to_obs(state: TurnState, m: dict) -> Obs:
+    if m["offset"] is None:
+        # the bot counts turns from 1; handle a server that starts at 0
+        m["offset"] = 1 if state.t == 0 else 0
+    ob = Obs()
+    ob.t = state.t + m["offset"]
+    ob.me = m["me"]
+    ob.pos = sq(state.pos)
+    ob.opp = sq(state.opp) if state.opp is not None else None
+    seen = 0
+    for c in state.trails:
+        seen |= BIT[sq(c)]
+    ob.seen = seen & VIEW[ob.pos]
+    ob.pickup = state.pickup
+    ob.placed = ((sq(state.placed.pos), state.placed.pt + m["offset"])
+                 if state.placed else None)
+    ob.owns = ob.can_bomb = state.has_bomb
+    return ob
+
+
+def on_turn(state: TurnState, match_state: dict, tournament_state: dict) -> Action:
+    legal = {}  # target square -> direction
+    for d in state.board.legal_moves():
+        target = state.board.simulate_move(d)
+        if state.placed is None or target != state.placed.pos:
+            legal[sq(target)] = d
+    try:
+        a = match_state["bot"].act(to_obs(state, match_state))
+        if a is not None and a < 0 and state.has_bomb:
+            return place_bomb(-a)
+        if a in legal:
+            return move(legal[a])
+        print(f"[bot] t={state.t} fallback used")
+    except Exception as e:
+        print(f"[bot] t={state.t} error: {e!r}")
+    if legal:
+        # most open neighbouring square
+        best = max(legal.values(), key=lambda d: len(
+            state.board.legal_moves(state.board.simulate_move(d))))
+        return move(best)
+    return place_bomb(5) if state.has_bomb else move("N")
+
+
+def on_match_end(end: EndInfo, match_state: dict, tournament_state: dict) -> None:
     tournament_state["matches"] += 1
-    if end.is_draw:
-        tournament_state["draws"] += 1
-    elif end.is_win:
-        tournament_state["wins"] += 1
-    else:
-        tournament_state["losses"] += 1
+    key = "draws" if end.is_draw else "wins" if end.is_win else "losses"
+    tournament_state[key] += 1
+    print(f"[bot] {tournament_state}")
 
 
 if __name__ == "__main__":
